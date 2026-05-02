@@ -389,11 +389,20 @@ class DFlashEngine(BaseEngine):
                 temperature=temperature,
             )
 
+        thinking_enabled = kwargs.pop("_thinking_enabled", False)
+
         summary = await loop.run_in_executor(get_mlx_executor(), _run)
 
         generated = summary.get("generated_token_ids", [])
         text = self._tokenizer_obj.decode(generated, skip_special_tokens=True)
         text = clean_special_tokens(text)
+
+        # Prepend <think> prefix so extract_thinking() can separate
+        # thinking from content. The chat template puts <think>\n in the
+        # prompt, but DFlash only emits generated tokens (after the prompt),
+        # so the opening tag is missing from the output.
+        if thinking_enabled:
+            text = "<think>\n" + text
 
         return GenerationOutput(
             text=text,
@@ -449,6 +458,9 @@ class DFlashEngine(BaseEngine):
                 yield output
             return
 
+        thinking_enabled = kwargs.pop("_thinking_enabled", False)
+        think_prefix_sent = False
+
         prompt_len = len(prompt_tokens)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
@@ -469,6 +481,14 @@ class DFlashEngine(BaseEngine):
 
         while True:
             new_text, new_tokens, finished, metrics = await queue.get()
+
+            # Prepend <think> prefix on first chunk so ThinkingParser
+            # can separate thinking from content. The chat template puts
+            # <think>\n in the prompt, but DFlash only emits generated
+            # tokens (after the prompt), so the opening tag is missing.
+            if thinking_enabled and not think_prefix_sent and new_text:
+                new_text = "<think>\n" + new_text
+                think_prefix_sent = True
 
             total_text += new_text
             total_completion += len(new_tokens)
@@ -514,6 +534,10 @@ class DFlashEngine(BaseEngine):
             messages, template_tools, chat_template_kwargs=ct_kwargs
         )
 
+        # Pass thinking state so generate() can prepend <think> prefix
+        if ct_kwargs and ct_kwargs.get("enable_thinking") is True:
+            kwargs["_thinking_enabled"] = True
+
         return await self.generate(
             prompt=prompt, max_tokens=max_tokens, temperature=temperature,
             top_p=top_p, top_k=top_k, min_p=min_p,
@@ -542,6 +566,10 @@ class DFlashEngine(BaseEngine):
         prompt = self._apply_chat_template(
             messages, template_tools, chat_template_kwargs=ct_kwargs
         )
+
+        # Pass thinking state so stream_generate() can prepend <think> prefix
+        if ct_kwargs and ct_kwargs.get("enable_thinking") is True:
+            kwargs["_thinking_enabled"] = True
 
         async for output in self.stream_generate(
             prompt=prompt, max_tokens=max_tokens, temperature=temperature,
